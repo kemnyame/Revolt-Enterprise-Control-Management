@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS ecm_records(
  UNIQUE(organization_id,reference),UNIQUE(organization_id,source_key),CHECK(parent_id IS NULL OR parent_id<>id),
  CHECK(module IN ('plans','risks','reviews','slas','assets','licences','changes','actions'))
 );
+CREATE TABLE IF NOT EXISTS ecm_plan_proposals(
+ organization_id integer NOT NULL REFERENCES organizations(id),reference text NOT NULL,
+ title text NOT NULL,priority text NOT NULL,due_date date NOT NULL,details jsonb NOT NULL,
+ adopted_plan_id bigint UNIQUE REFERENCES ecm_records(id),
+ PRIMARY KEY(organization_id,reference)
+);
 CREATE INDEX IF NOT EXISTS ecm_records_scope ON ecm_records(organization_id,module,status,due_date);
 CREATE UNIQUE INDEX IF NOT EXISTS ecm_licence_match ON ecm_records(organization_id,lower(title),lower(coalesce(details->>'vendor','')),lower(coalesce(details->>'licence_type','')),lower(coalesce(details->>'department',''))) WHERE module='licences' AND archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS ecm_records_owner ON ecm_records(organization_id,owner_id);

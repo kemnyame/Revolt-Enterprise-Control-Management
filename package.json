@@ -6,7 +6,7 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "node scripts/validate-public.mjs && node --check public/management.js && tsc",
+    "build": "node scripts/validate-public.mjs && node --check public/management.js && node --check public/annual-plan.js && tsc",
     "start": "node dist/server.js",
     "test": "node --test tests/domain.test.cjs",
     "postinstall": "npm run build && node scripts/release-check.mjs"

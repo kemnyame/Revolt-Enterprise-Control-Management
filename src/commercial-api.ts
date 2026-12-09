@@ -8,6 +8,7 @@ import multer from 'multer';
 import {parseLicenceSpreadsheet,licenceTemplate} from './licence-spreadsheet';
 import {workModules,moduleName,validateRecord,nextSteps,independentStep,riskScore,id,text,date,fail,temporaryPassword,csvCell} from './commercial-domain';
 import {controlCatalog,integrationCatalog} from './seed';
+import {annualPlan,annualPlanWorkbook} from './annual-plan';
 
 export type SessionUser={id:number;orgId:number;role:string;email:string;name:string;mustChange?:boolean;platformAdmin?:boolean;sessionVersion?:number;subscriptionExpired?:boolean};
 type Req=Request&{user?:SessionUser};
@@ -48,13 +49,55 @@ export function registerCommercial(app:Express,ctx:Context){
   res.json({organization:org.rows[0],users:people.rows,controls:controls.rows,evidence:evidence.rows,modules:workModules,can_write:writers.includes(u.role),can_review:reviewers.includes(u.role),can_admin:u.role==='admin',platform_admin:!!u.platformAdmin});
  }));
  app.get('/api/commercial/lookups',auth,wrap(async(req,res)=>{const u=req.user!,q=await pool.query("SELECT r.id,r.title,r.reference,r.module FROM ecm_records r WHERE r.organization_id=$1 AND r.module IN ('assets','plans') AND NOT r.is_sample AND r.archived_at IS NULL"+readScope(u)+' ORDER BY r.title LIMIT 2000',[u.orgId]);const findings=await pool.query('SELECT f.id,f.title FROM findings f LEFT JOIN controls c ON c.id=f.control_id WHERE f.organization_id=$1 AND NOT f.is_sample'+(u.role==='control_officer'?' AND c.assigned_user_id='+Number(u.id):'')+' ORDER BY f.title LIMIT 2000',[u.orgId]);res.json({assets:q.rows.filter(x=>x.module==='assets'),plans:q.rows.filter(x=>x.module==='plans'),findings:findings.rows})}));
+ app.get('/api/commercial/annual-plan',auth,wrap(async(req,res)=>{
+  const plan=await annualPlan(pool,req.user!,req.query.year,req.query.dataset);
+  res.setHeader('Cache-Control','private, no-store');
+  res.json(plan);
+ }));
+ app.get('/api/commercial/annual-plan.xlsx',auth,permit('reports.read'),wrap(async(req,res)=>{
+  const plan=await annualPlan(pool,req.user!,req.query.year,req.query.dataset);
+  await audit(req.user!,'EXPORT','annual_review_plan',null,{year:plan.year,records:plan.records.length});
+  res.setHeader('Cache-Control','private, no-store');
+  res.attachment('annual-review-plan-'+plan.year+'.xlsx');
+  await annualPlanWorkbook(plan).xlsx.write(res);
+  res.end();
+ }));
  app.get('/api/work/:module',auth,wrap(async(req,res)=>{
   const module=moduleName(String(req.params.module)),f=reportFilter(req,module),page=Math.max(1,Math.floor(Number(req.query.page)||1)),offset=(page-1)*25;
   const [rows,total,summary,statuses]=await Promise.all([pool.query(rowSelect+' WHERE '+f.where+" ORDER BY CASE r.priority WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END,r.due_date NULLS LAST,r.id DESC LIMIT 25 OFFSET "+offset,f.values),pool.query('SELECT count(*)::int AS count FROM ecm_records r WHERE '+f.where,f.values),pool.query("SELECT count(*)::int AS total,count(*) FILTER(WHERE r.status NOT IN ('Closed','Completed','Retired','Cancelled'))::int AS open,count(*) FILTER(WHERE r.status NOT IN ('Closed','Completed','Retired','Cancelled') AND r.due_date<current_date)::int AS overdue,count(*) FILTER(WHERE r.status IN ('Submitted','Pending Review','Implemented'))::int AS pending,count(*) FILTER(WHERE r.is_sample)::int AS samples FROM ecm_records r WHERE "+f.where,f.values),pool.query('SELECT r.status,count(*)::int AS count FROM ecm_records r WHERE '+f.where+' GROUP BY r.status ORDER BY r.status',f.values)]);
   res.json({records:rows.rows.map(mapRecord),total:total.rows[0].count,page,size:25,summary:summary.rows[0],statuses:statuses.rows});
  }));
- app.get('/api/work/:module/:id',auth,wrap(async(req,res)=>{const r=await scopedRecord(pool,req.user!,id(req.params.id,'record',true)!);if(r.module!==moduleName(String(req.params.module)))fail('Record not found.',404);const [events,children,renewals]=await Promise.all([pool.query('SELECT e.*,u.name AS actor_name FROM ecm_events e JOIN users u ON u.id=e.actor_id WHERE e.organization_id=$1 AND e.record_id=$2 ORDER BY e.id DESC LIMIT 100',[req.user!.orgId,r.id]),pool.query(rowSelect+' WHERE r.organization_id=$1 AND r.parent_id=$2 ORDER BY r.id DESC LIMIT 100',[req.user!.orgId,r.id]),pool.query('SELECT * FROM ecm_renewals WHERE organization_id=$1 AND licence_id=$2 ORDER BY id DESC LIMIT 100',[req.user!.orgId,r.id])]);res.json({record:mapRecord(r),events:events.rows,children:children.rows.map(mapRecord),renewals:renewals.rows})}));
- app.post('/api/work/:module',auth,wrap(async(req,res)=>{write(req.user!);const module=moduleName(String(req.params.module)),d=validateRecord(module,req.body);const result=await once(pool,req.user!,req.body,'create:'+module,async db=>{await assignments(db,req.user!,d,req.user!.id);const ref=await db.query("SELECT $1||'-'||to_char(nextval('ecm_reference_seq'),'FM000000') AS ref",[workModules[module].prefix]);const q=await db.query(`INSERT INTO ecm_records(organization_id,module,reference,title,description,owner_id,reviewer_id,priority,status,due_date,details,parent_id,asset_id,control_id,finding_id,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16) RETURNING *`,[req.user!.orgId,module,ref.rows[0].ref,d.title,d.description,d.owner_id,d.reviewer_id,d.priority,workModules[module].initial,d.due_date,d.details,d.parent_id,d.asset_id,d.control_id,d.finding_id,req.user!.id]);const row=q.rows[0];await event(db,req.user!,row.id,'CREATE','Created '+row.reference,null,row);await notifyOwner(db,req.user!,row,'You have been assigned a new record.','assigned:'+row.id+':1');return mapRecord(row)});res.status(201).json(result)}));
+ app.get('/api/work/:module/:id',auth,wrap(async(req,res)=>{const r=await scopedRecord(pool,req.user!,id(req.params.id,'record',true)!);if(r.module!==moduleName(String(req.params.module)))fail('Record not found.',404);const [events,children,renewals]=await Promise.all([pool.query('SELECT e.*,u.name AS actor_name FROM ecm_events e JOIN users u ON u.id=e.actor_id WHERE e.organization_id=$1 AND e.record_id=$2 ORDER BY e.id DESC LIMIT 100',[req.user!.orgId,r.id]),pool.query(rowSelect+' WHERE r.organization_id=$1 AND r.parent_id=$2 AND r.archived_at IS NULL'+readScope(req.user!)+' ORDER BY r.id DESC LIMIT 100',[req.user!.orgId,r.id]),pool.query('SELECT * FROM ecm_renewals WHERE organization_id=$1 AND licence_id=$2 ORDER BY id DESC LIMIT 100',[req.user!.orgId,r.id])]);res.json({record:mapRecord(r),events:events.rows,children:children.rows.map(mapRecord),renewals:renewals.rows})}));
+ app.post('/api/work/:module',auth,wrap(async(req,res)=>{
+  const u=req.user!;
+  write(u);
+  const module=moduleName(String(req.params.module)),d=validateRecord(module,req.body);
+  const proposal=text(req.body.proposal_ref,'Proposal reference',80);
+  if(proposal&&(module!=='plans'||u.role==='control_officer')) fail('Proposal unavailable.',403);
+  const result=await once(pool,u,req.body,'create:'+module,async db=>{
+   let reference:string;
+   if(proposal){
+    const pending=await db.query('SELECT adopted_plan_id FROM ecm_plan_proposals WHERE organization_id=$1 AND reference=$2 FOR UPDATE',[u.orgId,proposal]);
+    if(!pending.rowCount) fail('Proposal unavailable.',404);
+    if(pending.rows[0].adopted_plan_id) fail('This review has already been assigned. Reload the annual plan.',409);
+    if(d.details.plan_type!=='Scheduled review') fail('Keep the proposed item as a scheduled review.');
+    reference=proposal;
+   }else{
+    const ref=await db.query("SELECT $1||'-'||to_char(nextval('ecm_reference_seq'),'FM000000') AS ref",[workModules[module].prefix]);
+    reference=ref.rows[0].ref;
+   }
+   await assignments(db,u,d,u.id);
+   const q=await db.query(`INSERT INTO ecm_records(organization_id,module,reference,title,description,owner_id,reviewer_id,priority,status,due_date,details,parent_id,asset_id,control_id,finding_id,created_by,updated_by)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16) RETURNING *`,
+    [u.orgId,module,reference,d.title,d.description,d.owner_id,d.reviewer_id,d.priority,workModules[module].initial,d.due_date,d.details,d.parent_id,d.asset_id,d.control_id,d.finding_id,u.id]);
+   const row=q.rows[0];
+   if(proposal) await db.query('UPDATE ecm_plan_proposals SET adopted_plan_id=$3 WHERE organization_id=$1 AND reference=$2',[u.orgId,proposal,row.id]);
+   await event(db,u,row.id,'CREATE',(proposal?'Assigned proposed review ':'Created ')+reference,null,row);
+   await notifyOwner(db,u,row,'You have been assigned a new record.','assigned:'+row.id+':1');
+   return mapRecord(row);
+  });
+  res.status(201).json(result);
+ }));
  app.put('/api/work/:module/:id',auth,wrap(async(req,res)=>{write(req.user!);const module=moduleName(String(req.params.module)),d=validateRecord(module,req.body);const result=await once(pool,req.user!,req.body,'update:'+req.params.id,async db=>{const before=await scopedRecord(db,req.user!,id(req.params.id,'record',true)!,true);sampleGuard(before);if(before.module!==module)fail('Record not found.',404);if(before.archived_at||terminal(before.status))fail('Reopen this record before editing.');if(Number(req.body.version)!==before.version)fail('This record changed. Reload before saving.',409);if((module==='changes'&&!['Draft','Rejected'].includes(before.status))||(module==='plans'&&['Approved','In Progress'].includes(before.status))||(module==='slas'&&before.status==='Active'))fail('Return the record to Draft or Under Review before changing its approved scope.');await assignments(db,req.user!,d,before.created_by);if(d.parent_id===Number(before.id))fail('A record cannot link to itself.');if(d.parent_id){const cycle=await db.query('WITH RECURSIVE p AS(SELECT id,parent_id FROM ecm_records WHERE id=$1 UNION SELECT r.id,r.parent_id FROM ecm_records r JOIN p ON r.id=p.parent_id) SELECT id FROM p WHERE id=$2',[d.parent_id,before.id]);if(cycle.rowCount)fail('The selected relationship creates a cycle.');}
    d.details={...before.details,...d.details};
     const status=before.status==='Pending Review'?'In Progress':before.status;

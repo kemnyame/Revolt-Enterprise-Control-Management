@@ -4,7 +4,7 @@ export type Field={key:string;label:string;type?:string;required?:boolean;option
 export type ModuleDefinition={name:string;singular:string;prefix:string;description:string;statuses:string[];initial:string;fields:Field[]};
 const f=(key:string,label:string,type='text',required=false,options?:string[]):Field=>({key,label,type,required,options});
 export const workModules:Record<string,ModuleDefinition>={
- plans:{name:'IT Control Plan',singular:'Review plan',prefix:'PLN',description:'Annual programmes, review schedules, resources and assignments.',statuses:['Draft','Submitted','Approved','In Progress','Completed'],initial:'Draft',fields:[f('year','Plan year','year',true),f('start_date','Start date','date',true),f('end_date','End date','date',true),f('scope','Review scope','textarea',true),f('objectives','Objectives','textarea',true),f('frequency','Review frequency','select',true,['Annual','Half-yearly','Quarterly','Monthly','Weekly','Continuous']),f('resource_hours','Estimated hours','number'),f('notes','Planning notes','textarea')]},
+ plans:{name:'IT Control Plan',singular:'Review plan',prefix:'PLN',description:'Annual programmes, review schedules, resources and assignments.',statuses:['Draft','Submitted','Approved','In Progress','Completed'],initial:'Draft',fields:[f('plan_type','Plan item type','select',false,['Scheduled review','Annual programme']),f('year','Plan year','year',true),f('lead_role','Suggested lead role'),f('start_date','Start date','date',true),f('end_date','End date','date',true),f('scope','Review scope','textarea',true),f('objectives','Objectives','textarea',true),f('frequency','Review frequency','select',true,['Annual','Half-yearly','Quarterly','Monthly','Weekly','Continuous']),f('resource_hours','Estimated hours','number'),f('notes','Planning notes','textarea'),f('planned_tests','Scheduled tests','test_schedule')]},
  risks:{name:'Risk Register',singular:'Risk',prefix:'RSK',description:'Identify risk, rate exposure and track accountable treatment.',statuses:['Identified','Assessing','Treatment','Monitoring','Closed'],initial:'Identified',fields:[f('category','Risk category','select',true,['Cybersecurity','Technology','Operational','Third party','Data','Compliance','Financial','Other']),f('cause','Cause and potential impact','textarea',true),f('likelihood','Inherent likelihood (1–5)','rating',true),f('impact','Inherent impact (1–5)','rating',true),f('existing_controls','Existing safeguards','textarea'),f('treatment','Treatment plan','textarea',true),f('residual_likelihood','Residual likelihood (1–5)','rating'),f('residual_impact','Residual impact (1–5)','rating'),f('completion','Closure rationale','textarea')]},
  reviews:{name:'Audit & Reviews',singular:'Review',prefix:'REV',description:'Plan engagements, document testing and obtain independent sign-off.',statuses:['Planned','In Progress','Pending Review','Closed'],initial:'Planned',fields:[f('review_type','Review type','select',true,['IT audit','Control review','Thematic review','Compliance review','Follow-up']),f('period_start','Period starts','date',true),f('period_end','Period ends','date',true),f('scope','Scope and objectives','textarea',true),f('criteria','Assessment criteria','textarea',true),f('procedure','Work programme / procedure','textarea',true),f('sample','Population and sample','textarea'),f('conclusion','Conclusion and recommendations','textarea'),f('evidence_ids','Evidence IDs used','evidence')]},
  slas:{name:'SLA Management',singular:'SLA',prefix:'SLA',description:'Supplier commitments, service levels, expiry and notice periods.',statuses:['Draft','Active','Under Review','Closed'],initial:'Draft',fields:[f('vendor','Vendor','text',true),f('service','Service / contract scope','textarea',true),f('start_date','Effective date','date',true),f('end_date','Expiry date','date',true),f('availability','Availability target (%)','percentage'),f('response_hours','Response target (hours)','number'),f('resolution_hours','Resolution target (hours)','number'),f('notification_minutes','Downtime notification target (minutes)','number'),f('notification_clause','Downtime notification obligation','textarea'),f('notice_days','Termination / renewal notice (days)','integer'),f('obligations','Other vendor obligations','textarea'),f('performance','Performance review notes','textarea')]},
@@ -18,10 +18,29 @@ export function text(value:unknown,label:string,max=6000,required=false){if(type
 export function date(value:unknown,label:string,required=false){const s=text(value,label,10,required);if(s&&(!/^\d{4}-\d{2}-\d{2}$/.test(s)||!Number.isFinite(Date.parse(s+'T00:00:00Z'))||new Date(s+'T00:00:00Z').toISOString().slice(0,10)!==s))fail('Choose a valid '+label+'.');return s}
 export function id(value:unknown,label:string,required=false):number|null{if(value==null||value===''){if(required)fail(label+' is required.');return null}const n=Number(value);if(!Number.isSafeInteger(n)||n<1)fail('Choose a valid '+label+'.');return n}
 export function moduleName(value:string){if(!Object.hasOwn(workModules,value))fail('Module not found.',404);return value}
+export function validatePlannedTests(input:unknown){
+  if(input==null||input==='') return [];
+  if(!Array.isArray(input)||input.length>150) fail('Schedule up to 150 tests per review.');
+  const references=new Set<string>();
+  return input.map(item=>{
+    if(!item||typeof item!=='object'||Array.isArray(item)) fail('Enter a valid scheduled test.');
+    const reference=text(item.reference,'Test reference',80,true);
+    const key=reference.toLowerCase();
+    if(references.has(key)) fail('Each test in a review needs a different reference.');
+    references.add(key);
+    const size=text(item.sample_size,'Suggested sample size',8);
+    if(size&&!/^\d+$/.test(size)) fail('Suggested sample size must be a whole number.');
+    return {reference,control_code:text(item.control_code,'Control code',100,true),
+      title:text(item.title,'Test title',240,true),date:date(item.date,'scheduled test date',true),
+      procedure:text(item.procedure,'Planned procedure',6000),sample_size:size};
+  });
+}
+
 export function validateRecord(module:string,body:any){
  const definition=workModules[moduleName(module)];if(!body||typeof body!=='object'||Array.isArray(body))fail('Record could not be read.');
  const raw=body.details??{};if(typeof raw!=='object'||Array.isArray(raw))fail('Detail fields could not be read.');const details:Record<string,any>={};
  for(const field of definition.fields){
+  if(field.type==='test_schedule'){details[field.key]=validatePlannedTests(raw[field.key]);continue}
   if(field.type==='evidence'){const ids=raw[field.key]??[];if(!Array.isArray(ids)||ids.length>100)fail('Select at most 100 evidence items.');details[field.key]=[...new Set(ids.map(x=>id(x,'evidence',true)))];continue}
   const s=text(raw[field.key],field.label,6000,field.required);if(s&&field.type==='date')date(s,field.label);
   if(s&&field.type==='select'&&!field.options?.includes(s))fail('Choose a valid '+field.label+'.');
